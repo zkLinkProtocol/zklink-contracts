@@ -136,52 +136,18 @@ contract ZkLinkPeriphery is ReentrancyGuard, Storage, Events {
         pendingBalances[l2Owner][_tokenId] = l2Balance - l2Amount;
 
         // ===Interactions===
-        _withdrawTo(_owner, rt.tokenAddress, _amount, new bytes(0));
+        _withdrawTo(_owner, rt.tokenAddress, _amount);
         emit Withdrawal(_tokenId, _amount);
     }
 
-    /// @notice  Withdraws tokens from zkLink contract to the target contract
-    /// @param _owner Address of the tokens owner
-    /// @param _tokenAddress Token address
-    /// @param _amount The actual withdrawn amount
-    /// @param _data The target contract address and call data
-    /// @param _accountIdOfNonce Account that supply nonce
-    /// @param _subAccountIdOfNonce SubAccount that supply nonce
-    /// @param _nonce SubAccount nonce
-    /// @param _callTarget True when call target or withdraw pending balance to owner
-    function withdrawPendingBalanceWithCall(address payable _owner, address _tokenAddress, uint128 _amount, bytes memory _data, uint32 _accountIdOfNonce, uint8 _subAccountIdOfNonce, uint32 _nonce, bool _callTarget) external nonReentrant {
-        // ===Checks===
-        // pending withdraw record MUST be exist
-        bytes32 dataHash = keccak256(_data);
-        bytes32 withdrawWithDataHash = getWithdrawWithDataHash(_owner, _tokenAddress, _amount, dataHash, _accountIdOfNonce, _subAccountIdOfNonce, _nonce);
-        require(pendingWithdrawWithCalls[withdrawWithDataHash], "z0");
-
-        // ===Effects===
-        pendingWithdrawWithCalls[withdrawWithDataHash] = false;
-
-        if (_callTarget) {
-            // decode data
-            (address targetContract, bytes memory callData) = abi.decode(_data, (address, bytes));
-            _withdrawTo(payable(targetContract), _tokenAddress, _amount, callData);
-        } else {
-            _withdrawTo(_owner, _tokenAddress, _amount, new bytes(0));
-        }
-        emit WithdrawalCall(withdrawWithDataHash);
-    }
-
-    function _withdrawTo(address payable _to,  address _tokenAddress, uint128 _amount, bytes memory _callData) internal {
+    function _withdrawTo(address payable _to, address _tokenAddress, uint128 _amount) internal {
         // ===Interactions===
         if (_tokenAddress == ETH_ADDRESS) {
             // solhint-disable-next-line  avoid-low-level-calls
-            (bool success, ) = _to.call{value: _amount}(_callData);
+            (bool success, ) = _to.call{value: _amount}("");
             require(success, "b1");
         } else {
             IERC20(_tokenAddress).safeTransfer(_to, _amount);
-            if (_callData.length > 0) {
-                // solhint-disable-next-line  avoid-low-level-calls
-                (bool success, ) = _to.call(_callData);
-                require(success, "b2");
-            }
         }
     }
 
