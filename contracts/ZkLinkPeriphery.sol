@@ -4,6 +4,7 @@ pragma solidity ^0.8.0;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "./zksync/ReentrancyGuard.sol";
 import "./zksync/Events.sol";
 import "./Storage.sol";
@@ -30,6 +31,29 @@ contract ZkLinkPeriphery is ReentrancyGuard, Storage, Events {
     }
 
     // #if CHAIN_ID == MASTER_CHAIN_ID
+    // Append only. The original Storage layout ends at slot 67.
+    address public proofApprover;
+    uint64 public approvalEpoch;
+    uint64 public approvalNonce;
+
+    bytes32 private constant APPROVAL_DOMAIN = keccak256(
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    );
+    bytes32 private constant APPROVAL_TYPE = keccak256(
+        "ProofApproval(uint8 zkChainId,uint32 firstBlock,uint32 lastBlock,bytes32 parentHash,bytes32 blocksHash,bytes32 proofHash,address submitter,uint64 epoch,uint64 nonce,uint64 deadline)"
+    );
+    event ProofApproverChanged(address indexed signer, uint64 epoch);
+    event ProofApproved(bytes32 indexed digest, address indexed signer, address indexed submitter, uint64 epoch, uint64 nonce);
+    event ProofApprovalInvalidated(uint64 epoch);
+
+    /// A zero address pauses proof publication. Rotation invalidates outstanding approvals.
+    function setProofApprover(address signer) external onlyGovernor {
+        require(signer == address(0) || (signer != networkGovernor && !validators[signer]), "role");
+        proofApprover = signer;
+        ++approvalEpoch;
+        emit ProofApproverChanged(signer, approvalEpoch);
+    }
+
     /// @notice Withdraws token from ZkLink to root chain in case of exodus mode. User must provide proof that he owns funds
     /// @param _storedBlockInfo Last verified block
     /// @param _owner Owner of the account
@@ -246,14 +270,45 @@ contract ZkLinkPeriphery is ReentrancyGuard, Storage, Events {
         uint256[16] subproofsLimbs;
     }
 
-    /// @notice Blocks commitment verification.
-    /// @dev Only verifies block commitments without any other processing
-    function proveBlocks(StoredBlockInfo[] memory _committedBlocks, ProofInput memory _proof) external nonReentrant {
+    function _verifyApproval(
+        uint32 firstBlock, uint32 lastBlock, bytes32 blocksHash,
+        bytes32 proofHash, uint64 deadline, bytes calldata signature
+    ) private {
+        address signer = proofApprover;
+        require(signer != address(0) && signer != networkGovernor && !validators[signer], "approver");
+        require(block.timestamp < deadline && deadline <= block.timestamp + 1 hours, "deadline");
+        bytes32 domain = keccak256(abi.encode(
+            APPROVAL_DOMAIN, keccak256("ApeX Proof Approval"), keccak256("1"),
+            block.chainid, address(this)
+        ));
+        uint64 nonce = approvalNonce;
+        bytes32 body = keccak256(abi.encode(
+            APPROVAL_TYPE, CHAIN_ID, firstBlock, lastBlock, storedBlockHashes[firstBlock - 1],
+            blocksHash, proofHash, msg.sender, approvalEpoch, nonce, deadline
+        ));
+        bytes32 digest = ECDSA.toTypedDataHash(domain, body);
+        require(ECDSA.recover(digest, signature) == signer, "signature");
+        ++approvalNonce;
+        emit ProofApproved(digest, signer, msg.sender, approvalEpoch, nonce);
+    }
+
+    /// @notice The legacy two-argument entry point is intentionally absent.
+    function proveBlocks(
+        StoredBlockInfo[] memory _committedBlocks, ProofInput memory _proof,
+        bytes calldata sig
+    ) external onlyValidator nonReentrant {
+        // Exactly uint64 deadline (big endian) || 65-byte canonical ECDSA signature.
+        require(sig.length == 73, "sigLength");
         // ===Checks===
         uint32 currentTotalBlocksProven = totalBlocksProven;
+        uint256 count = _committedBlocks.length;
+        require(count > 0 && _proof.commitments.length == count && _proof.vkIndexes.length == count, "length");
+        bytes32[] memory hashes = new bytes32[](count);
         for (uint256 i = 0; i < _committedBlocks.length; ++i) {
             currentTotalBlocksProven = currentTotalBlocksProven + 1;
-            require(hashStoredBlockInfo(_committedBlocks[i]) == storedBlockHashes[currentTotalBlocksProven], "x0");
+            require(_committedBlocks[i].blockNumber == currentTotalBlocksProven, "order");
+            hashes[i] = hashStoredBlockInfo(_committedBlocks[i]);
+            require(hashes[i] == storedBlockHashes[currentTotalBlocksProven], "x0");
 
             // commitment of proof produced by zk has only 253 significant bits
             // 'commitment & INPUT_MASK' is used to set the highest 3 bits to 0 and leave the rest unchanged
@@ -263,6 +318,10 @@ contract ZkLinkPeriphery is ReentrancyGuard, Storage, Events {
 
         // ===Effects===
         require(currentTotalBlocksProven <= totalBlocksCommitted, "x2");
+        _verifyApproval(
+            totalBlocksProven + 1, currentTotalBlocksProven, keccak256(abi.encode(hashes)),
+            keccak256(abi.encode(_proof)), uint64(bytes8(sig[:8])), sig[8:]
+        );
         totalBlocksProven = currentTotalBlocksProven;
 
         // ===Interactions===
@@ -286,6 +345,10 @@ contract ZkLinkPeriphery is ReentrancyGuard, Storage, Events {
     function revertBlocks(StoredBlockInfo[] memory _blocksToRevert) external onlyValidator nonReentrant {
         uint32 blocksCommitted = totalBlocksCommitted;
         uint32 blocksToRevert = Utils.minU32(SafeCast.toUint32(_blocksToRevert.length), blocksCommitted - totalBlocksExecuted);
+        if (blocksToRevert != 0) {
+            ++approvalEpoch;
+            emit ProofApprovalInvalidated(approvalEpoch);
+        }
         uint64 revertedPriorityRequests = 0;
 
         for (uint32 i = 0; i < blocksToRevert; ++i) {
